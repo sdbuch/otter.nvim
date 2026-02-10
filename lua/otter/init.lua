@@ -90,6 +90,7 @@ M.activate = function(languages, completion, diagnostics, tsquery, preambles, po
     },
     diagnostics_namespaces = {},
     diagnostics_group = nil,
+    signature_group = nil,
   }
 
   local code_chunks = keeper.extract_code_chunks(main_nr)
@@ -200,6 +201,87 @@ M.activate = function(languages, completion, diagnostics, tsquery, preambles, po
       keeper.rafts[main_nr] = nil
     end,
   })
+
+  -- ---------------------------------------------------------------------------
+  -- Signature-help autopopup for embedded chunks
+  -- ---------------------------------------------------------------------------
+  do
+    local sig_grp = vim.api.nvim_create_augroup("OtterSignature" .. main_nr, { clear = true })
+    local arglist_depth = 0
+    vim.api.nvim_create_autocmd("InsertCharPre", {
+      group = sig_grp,
+      buffer = main_nr,
+      callback = function(ev)
+        local ch = (ev and ev.char) or vim.v.char or ""
+
+        local lang = keeper.get_current_language_context(main_nr)
+        if lang ~= "python" then
+          return
+        end
+
+        if ch == ")" then
+          if arglist_depth > 0 then
+            arglist_depth = arglist_depth - 1
+          end
+          return
+        elseif ch == "(" then
+          if arglist_depth > 0 then
+            arglist_depth = arglist_depth + 1
+            return
+          end
+          local _, col = unpack(vim.api.nvim_win_get_cursor(0))
+          if col > 0 then
+            local line = vim.api.nvim_get_current_line()
+            local prev = line:sub(col, col)
+            if prev:match("[%w_]") then
+              vim.defer_fn(function()
+                if vim.api.nvim_get_current_buf() == main_nr then
+                  pcall(vim.lsp.buf.signature_help)
+                  arglist_depth = 1
+                end
+              end, 40)
+            end
+          end
+        elseif ch == "," then
+          if arglist_depth > 0 then
+            vim.defer_fn(function()
+              if vim.api.nvim_get_current_buf() == main_nr then
+                pcall(vim.lsp.buf.signature_help)
+              end
+            end, 40)
+          end
+        end
+      end,
+      desc = "[otter] auto signatureHelp for embedded language chunks",
+    })
+
+    vim.api.nvim_create_autocmd("InsertLeave", {
+      group = sig_grp,
+      buffer = main_nr,
+      callback = function()
+        arglist_depth = 0
+      end,
+      desc = "[otter] reset signature state on InsertLeave",
+    })
+
+    vim.api.nvim_create_autocmd("CompleteChanged", {
+      group = sig_grp,
+      buffer = main_nr,
+      callback = function()
+        vim.defer_fn(function()
+          if vim.api.nvim_get_current_buf() == main_nr and vim.fn.pumvisible() == 1 then
+            local lang = keeper.get_current_language_context(main_nr)
+            if lang == "python" and arglist_depth > 0 then
+              pcall(vim.lsp.buf.signature_help)
+            end
+          end
+        end, 40)
+      end,
+      desc = "[otter] refresh signatureHelp on completion item change",
+    })
+
+    keeper.rafts[main_nr].signature_group = sig_grp
+  end
 
   -- this has to happen again after the
   -- otter buffers got their own lsps
@@ -338,6 +420,12 @@ M.deactivate = function(completion, diagnostics)
     if id ~= nil then
       vim.api.nvim_del_augroup_by_id(id)
     end
+  end
+
+  -- remove signature help autocommands
+  local sig_id = keeper.rafts[main_nr].signature_group
+  if sig_id ~= nil then
+    vim.api.nvim_del_augroup_by_id(sig_id)
   end
 
   -- stop otter-ls
